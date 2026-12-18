@@ -3,6 +3,8 @@ MPICXX = mpicxx
 HOST_COMP = mpicc
 ARCH = sm_60
 NVCC = nvcc
+CUDA_HOME ?= $(abspath $(dir $(shell command -v $(NVCC)))/..)
+CUDA_LIBDIR ?= $(CUDA_HOME)/lib64
 CXXFLAGS = -O2 -std=c++11 -Wall -Wextra -ffp-contract=off
 BASE = omp_cycle.hpp run_csv.hpp grid.hpp equation.hpp parallel.hpp pcg.hpp
 .PHONY: all cpu cuda test
@@ -23,5 +25,7 @@ build/mpi: cpu.cpp $(BASE) | build
 	$(MPICXX) $(CXXFLAGS) -DUSE_MPI $< -o $@
 build/hybrid: cpu.cpp $(BASE) | build
 	$(MPICXX) $(CXXFLAGS) -DUSE_MPI -fopenmp $< -o $@
-build/mpi_cuda_$(ARCH): mpi_cuda.cu kernels.cuh $(BASE) | build
-	$(NVCC) -std=c++11 -O2 --fmad=false -arch=$(ARCH) -ccbin $(HOST_COMP) -DUSE_MPI $< -o $@ -lstdc++
+build/gpu_$(ARCH).o: mpi_cuda.cu kernels.cuh $(BASE) | build
+	$(NVCC) -std=c++11 -O2 --fmad=false -arch=$(ARCH) -ccbin $(HOST_COMP) -DUSE_MPI -c $< -o $@
+build/mpi_cuda_$(ARCH): build/gpu_$(ARCH).o
+	$(MPICXX) $< -L$(CUDA_LIBDIR) -lcudart -o $@

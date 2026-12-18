@@ -1,0 +1,5 @@
+/build/
+/results/
+/diagnostics/
+__pycache__/
+*.pyc
