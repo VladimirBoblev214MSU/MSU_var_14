@@ -8,6 +8,7 @@ from pathlib import Path
 import shlex
 import shutil
 import subprocess
+import sys
 import time
 
 ROOT = Path(__file__).resolve().parent
@@ -54,15 +55,34 @@ def quote(args):
 
 def command(case,folder,queue):
     kind,m,n,p,t,k=case
-    slots=min(20,t) if kind=="openmp" else p
-    request=["bsub","-q",queue,"-W","00:15","-n",str(slots),
+    threaded=kind in ("openmp","hybrid")
+    slots=min(20,p*t) if threaded else p
+    use_smt=threaded and p*t>slots
+    walltime="00:30" if kind=="hybrid" and (m,n,p,t)==(800,1200,4,8) else "00:15"
+    request=["bsub","-q",queue,"-W",walltime,"-n",str(slots),
              "-J","v14_"+label(case),"-oo",str(folder/"lsf.out"),"-eo",str(folder/"lsf.err")]
     if slots<=20:
         request+=["-R","span[hosts=1]"]
+    if use_smt:
+        request+=["-x"]
+    if kind=="hybrid" and (p,t)==(20,8):
+        request+=["-m","polus-c2-ib.bmc.hpc.cs.msu.ru"]
     if kind=="cuda":
         request+=["-gpu","num={}:mode=exclusive_process".format(p)]
     request+=["hostname; python3 --version; " + quote(["python3",ROOT/"polus.py","worker","--folder",str(folder)])]
     return request
+
+
+def run_bound(arguments):
+    threads=int(arguments[0])
+    available=sorted(os.sched_getaffinity(0))
+    rank=os.environ.get("OMPI_COMM_WORLD_RANK","0")
+    print("rank={} logical_cpus={} mask={}".format(rank,len(available),available),
+          file=sys.stderr,flush=True)
+    if len(available)<threads:
+        raise RuntimeError("Too few logical CPUs allocated to rank "+rank)
+    executable=arguments[1:]
+    os.execv(executable[0],executable)
 
 
 def worker(folder):
@@ -74,8 +94,17 @@ def worker(folder):
     env=dict(os.environ,V14_SUMMARY_ONLY="1",OMP_NUM_THREADS=str(t),OMP_DYNAMIC="FALSE")
     exe="mpi_cuda_sm_60" if kind=="cuda" else kind
     cmd=[str(ROOT/"build"/exe),str(m),str(n)]
-    if kind in ("mpi","hybrid","cuda"):
+    if kind=="hybrid" and p*t>20:
+        if 20%p:
+            raise ValueError("The fixed SMT placement requires equal core groups")
+        env.update(OMP_PLACES="threads",OMP_PROC_BIND="spread")
+        cmd=["mpiexec","-n",str(p),"--map-by","slot:PE="+str(20//p),
+             "--bind-to","core","--report-bindings","python3",str(ROOT/"polus.py"),
+             "run-bound",str(t)]+cmd
+    elif kind in ("mpi","hybrid","cuda"):
         cmd=["mpiexec","-n",str(p)]+cmd
+    elif kind=="openmp" and t>20 and len(os.sched_getaffinity(0))<t:
+        raise RuntimeError("The node has too few logical CPUs for this OpenMP run")
     if k:
         cmd+=["--steps",str(k)]
     elif m<=80 or (kind=="serial" and m==800):
@@ -126,7 +155,7 @@ def main():
     parser.add_argument("--folder",type=Path)
     parser.add_argument("--queue",default="normal")
     parser.add_argument("--grid",nargs=2,type=int,default=[12800,19200])
-    parser.add_argument("--steps",type=int,default=20)
+    parser.add_argument("--steps",type=int,default=16)
     parser.add_argument("--dry-run",action="store_true")
     args=parser.parse_args()
     if args.stage=="worker":
@@ -144,11 +173,9 @@ def main():
     if not args.stage.isdigit() or not 1<=int(args.stage)<=len(plan):
         parser.error("Choose exactly one run number between 1 and 45")
     args.stage,selected=plan[int(args.stage)-1]
-    batch=[selected]
     base=ROOT/"results"/"polus"
     if args.dry_run:
-        for case in batch:
-            print(quote(command(case,base/label(case),args.queue)))
+        print(quote(command(selected,base/label(selected),args.queue)))
         return
     if not shutil.which("bsub"): raise RuntimeError("LSF environment required")
     if (base/label(selected)/"SUCCESS").is_file():
@@ -176,28 +203,18 @@ def main():
             for arch in ("sm_35","sm_60"):
                 subprocess.run(["make","cuda","ARCH="+arch,"HOST_COMP=mpicc"],check=True,
                                stdout=out,stderr=subprocess.STDOUT)
-    for case in batch:
-        folder=base/label(case)
-        folder.mkdir(exist_ok=False)
-        if (folder/"SUCCESS").exists():
-            if case==("serial",20,20,1,1,0) and not (base/"grid.csv").is_file():
-                raise RuntimeError("Missing grid.csv in previously completed series")
-            print("Already completed",folder.name)
-            continue
-        (folder/"case.json").write_text(json.dumps(case))
-        submit=command(case,folder,args.queue)
-        (folder/"submit.txt").write_text(quote(submit))
-        print("Submitting",folder.name,flush=True)
-        with (folder/"submission.log").open("w") as out:
-            subprocess.run(submit,check=True,stdout=out,stderr=subprocess.STDOUT)
-        return
-        if not (folder/"SUCCESS").exists(): raise RuntimeError("Check logs in "+str(folder))
-        for line in (folder/"stdout.txt").read_text().splitlines():
-            if line.startswith("V14 "):
-                values=dict(part.split("=",1) for part in line.split()[1:])
-                print(label(case),"it="+values["it"],"step="+values["step"],
-                      "residual="+values["residual"],"converged="+values["converged"],flush=True)
+    folder=base/label(selected)
+    folder.mkdir(exist_ok=False)
+    (folder/"case.json").write_text(json.dumps(selected))
+    submit=command(selected,folder,args.queue)
+    (folder/"submit.txt").write_text(quote(submit))
+    print("Submitting",folder.name,flush=True)
+    with (folder/"submission.log").open("w") as out:
+        subprocess.run(submit,check=True,stdout=out,stderr=subprocess.STDOUT)
 
 
 if __name__=="__main__":
-    main()
+    if len(sys.argv)>1 and sys.argv[1]=="run-bound":
+        run_bound(sys.argv[2:])
+    else:
+        main()
